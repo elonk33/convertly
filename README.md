@@ -1,4 +1,4 @@
-# Convertly
+# Hyrule Converter
 
 A browser-based converter for common image, text-document, and audio formats. Files are processed locally in your browser and are not uploaded.
 
