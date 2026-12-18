@@ -1,4 +1,5 @@
 const state = { category: "image", files: [] };
+let pdfLibPromise;
 
 const dropzone = document.querySelector("#dropzone");
 const fileInput = document.querySelector("#fileInput");
@@ -19,14 +20,19 @@ const categoryConfig = {
     accept: "image/jpeg,image/png,image/webp"
   },
   document: {
-    hint: "Supports TXT, MD, JSON, CSV, and PDF",
+    hint: "Supports TXT, MD, JSON, and CSV",
     formats: [["txt", "TXT"], ["md", "Markdown"], ["json", "JSON"], ["csv", "CSV"], ["pdf", "PDF"]],
-    accept: ".txt,.md,.json,.csv,.pdf,text/plain,text/csv,application/json"
+    accept: ".txt,.md,.json,.csv,text/plain,text/csv,application/json"
   },
   audio: {
     hint: "Supports MP3, WAV, M4A, and OGG",
     formats: [["wav", "WAV"]],
     accept: "audio/*"
+  },
+  pdf: {
+    hint: "Add at least two PDFs to combine, or choose one or more to compress",
+    formats: [["merge", "Combine PDFs"], ["compress", "Compress PDFs"]],
+    accept: ".pdf,application/pdf"
   }
 };
 
@@ -58,7 +64,8 @@ function setCategory(category) {
   fileHint.textContent = config.hint;
   fileInput.accept = config.accept;
   formatSelect.innerHTML = config.formats.map(([value, label]) => `<option value="${value}">${label}</option>`).join("");
-  qualityControl.style.display = category === "document" ? "none" : "block";
+  document.querySelector('label[for="formatSelect"]').textContent = category === "pdf" ? "PDF action" : "Convert to";
+  qualityControl.style.display = category === "document" || category === "pdf" || category === "audio" ? "none" : "block";
   renderFiles();
 }
 
@@ -88,21 +95,28 @@ function renderFiles() {
     });
     fileList.appendChild(item);
   });
-  convertButton.disabled = state.files.length === 0;
-  convertButton.childNodes[0].textContent = state.files.length > 1 ? `Convert ${state.files.length} files ` : "Convert file ";
+  const needsMultiplePdfs = state.category === "pdf" && formatSelect.value === "merge";
+  convertButton.disabled = state.files.length === 0 || (needsMultiplePdfs && state.files.length < 2);
+  if (state.category === "pdf") {
+    convertButton.childNodes[0].textContent = formatSelect.value === "merge"
+      ? state.files.length < 2 ? "Add another PDF " : `Combine ${state.files.length} PDFs `
+      : `Compress ${state.files.length} PDF${state.files.length === 1 ? "" : "s"} `;
+  } else {
+    convertButton.childNodes[0].textContent = state.files.length > 1 ? `Convert ${state.files.length} files ` : "Convert file ";
+  }
 }
 
 function addFiles(files) {
   const incoming = Array.from(files);
-  const config = categoryConfig[state.category];
   const allowed = incoming.filter(file => {
     if (state.category === "image") return /^image\/(jpeg|png|webp)$/.test(file.type);
     if (state.category === "audio") return file.type.startsWith("audio/");
-    return /\.(txt|md|json|csv|pdf)$/i.test(file.name);
+    if (state.category === "pdf") return /\.pdf$/i.test(file.name) || file.type === "application/pdf";
+    return /\.(txt|md|json|csv)$/i.test(file.name);
   });
   if (allowed.length !== incoming.length) showToast(`Some files aren't supported in ${state.category} mode`);
+  if (state.files.length + allowed.length > 10) showToast("Maximum 10 files at once");
   state.files = [...state.files, ...allowed].slice(0, 10);
-  if (state.files.length > 10) showToast("Maximum 10 files at once");
   renderFiles();
 }
 
@@ -111,7 +125,10 @@ dropzone.addEventListener("click", event => {
   if (event.target === browseButton) return;
   fileInput.click();
 });
-fileInput.addEventListener("change", () => addFiles(fileInput.files));
+fileInput.addEventListener("change", () => {
+  addFiles(fileInput.files);
+  fileInput.value = "";
+});
 ["dragenter", "dragover"].forEach(name => dropzone.addEventListener(name, event => {
   event.preventDefault();
   dropzone.classList.add("dragging");
@@ -125,6 +142,7 @@ dropzone.addEventListener("drop", event => addFiles(event.dataTransfer.files));
 document.querySelectorAll(".category").forEach(button => {
   button.addEventListener("click", () => setCategory(button.dataset.category));
 });
+formatSelect.addEventListener("change", renderFiles);
 qualityRange.addEventListener("input", () => qualityValue.textContent = `${qualityRange.value}%`);
 document.querySelector("#themeButton").addEventListener("click", () => {
   document.body.classList.toggle("dark");
@@ -194,6 +212,54 @@ async function convertDocument(file) {
   downloadBlob(new Blob([output], { type: "text/plain" }), `${base}.${target}`);
 }
 
+function loadPdfLib() {
+  if (window.PDFLib) return Promise.resolve(window.PDFLib);
+  if (!pdfLibPromise) {
+    pdfLibPromise = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "./vendor/pdf-lib.min.js";
+      script.onload = () => window.PDFLib ? resolve(window.PDFLib) : reject(new Error("PDF tools failed to load."));
+      script.onerror = () => {
+        pdfLibPromise = null;
+        reject(new Error("Couldn't load PDF tools. Check your internet connection and try again."));
+      };
+      document.head.appendChild(script);
+    });
+  }
+  return pdfLibPromise;
+}
+
+async function convertPdf(files, action) {
+  const { PDFDocument } = await loadPdfLib();
+  if (action === "merge") {
+    if (files.length < 2) throw new Error("Select at least two PDFs to combine.");
+    const merged = await PDFDocument.create();
+    for (const file of files) {
+      const source = await PDFDocument.load(await file.arrayBuffer());
+      const pages = await merged.copyPages(source, source.getPageIndices());
+      pages.forEach(page => merged.addPage(page));
+    }
+    const bytes = await merged.save({ useObjectStreams: true });
+    downloadBlob(new Blob([bytes], { type: "application/pdf" }), "combined.pdf");
+    return `Combined ${files.length} PDFs`;
+  }
+
+  let totalSaved = 0;
+  for (const file of files) {
+    const source = await PDFDocument.load(await file.arrayBuffer());
+    const bytes = await source.save({ useObjectStreams: true });
+    const output = new Blob([bytes], { type: "application/pdf" });
+    totalSaved += file.size - output.size;
+    const base = file.name.replace(/\.pdf$/i, "");
+    downloadBlob(output, `${base}-compressed.pdf`);
+  }
+  if (totalSaved > 0) {
+    const percent = Math.round((totalSaved / files.reduce((total, file) => total + file.size, 0)) * 100);
+    return `Compressed ${files.length} PDFs (${percent}% smaller)`;
+  }
+  return "No size reduction; downloaded optimized copies";
+}
+
 function createTextPdf(text) {
   const lines = text.replace(/[^\x20-\x7E\n]/g, "").split(/\r?\n/).slice(0, 900);
   const escaped = lines.map(line => line.replace(/([\\()])/g, "\\$1").slice(0, 95));
@@ -250,6 +316,11 @@ convertButton.addEventListener("click", async () => {
   convertButton.childNodes[0].textContent = "Converting... ";
   let count = 0;
   try {
+    if (state.category === "pdf") {
+      const message = await convertPdf(state.files, formatSelect.value);
+      showToast(message);
+      return;
+    }
     for (const file of state.files) {
       if (state.category === "image") await convertImage(file);
       else if (state.category === "document") await convertDocument(file);
@@ -260,7 +331,6 @@ convertButton.addEventListener("click", async () => {
   } catch (error) {
     showToast(error.message || "Conversion failed");
   } finally {
-    convertButton.disabled = state.files.length === 0;
-    convertButton.childNodes[0].textContent = state.files.length > 1 ? `Convert ${state.files.length} files ` : "Convert file ";
+    renderFiles();
   }
 });
